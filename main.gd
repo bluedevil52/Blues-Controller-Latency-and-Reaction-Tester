@@ -9,6 +9,7 @@ extends Control
 ## except Godot callbacks such as _ready, _process and _input.
 
 const Store = preload("res://benchmark_store.gd")
+const UI = preload("res://reaction_theme.gd")
 # An enum gives names to the possible states instead of using unexplained numbers.
 # Normal flow: IDLE -> RELEASE -> WAIT -> PENDING_GREEN -> GO -> FEEDBACK.
 # FEEDBACK goes back to RELEASE, or to COMPLETE when enough trials are recorded.
@@ -16,10 +17,12 @@ const Store = preload("res://benchmark_store.gd")
 enum Phase { IDLE, RELEASE, WAIT, PENDING_GREEN, GO, FEEDBACK, COMPLETE }
 const WAIT_RED := Color("b6253b")
 const GO_GREEN := Color("087f50")
-const MUTED := Color("99acc2")
-const ACCENT := Color("60e2b5")
+const MUTED := UI.MUTED
+const ACCENT := UI.ACCENT
+const ERROR_TEXT := Color("ffbca8")
 const PAGE_SIZE := 5
 const TRIAL_PAGE_SIZE := 10
+const MENU_FPS := 60
 # Durations are microseconds: 1 second = 1,000,000 microseconds.
 const RELEASE_SETTLE_US := 700000
 const WAIT_MIN_US := 1800000
@@ -47,8 +50,10 @@ var run_device: Dictionary = {}
 # A completed run stays here until saving succeeds. Starting again is blocked
 # while it is pending, so a disk error cannot silently discard the user's score.
 var pending_record: Dictionary = {}
-var frame_times: Array = []
+var frame_times := PackedFloat64Array()
 var records: Array = []
+var menu_window_mode := DisplayServer.WINDOW_MODE_WINDOWED
+var refresh_devices_on_return := false
 # Windows uses LocalAppData/LatencyTester. Tests supply their own fixture folder
 # so they never load real results, run migration, or alter real preferences.
 var results_folder := "" # Empty selects normal storage; tests supply an isolated folder.
@@ -74,6 +79,9 @@ var input_flash_until := 0
 const INPUT_FLASH_US := 180000
 var notice: Label
 var board: Tree
+var board_empty: Label
+var board_sort_label: Label
+var metric_values: Array[Label] = []
 var detail: Label
 var trial_values: Label
 var board_page_label: Label
@@ -91,6 +99,7 @@ var overlay: ColorRect
 var cue: Label
 var cue_detail: Label
 var cue_progress: Label
+var close_confirmation: ConfirmationDialog
 
 func _ready() -> void:
 	var storage_error := ""
@@ -98,12 +107,12 @@ func _ready() -> void:
 		var base := Store.data_folder()
 		results_folder = base.path_join("results")
 		settings_path = base.path_join("settings.cfg")
-		var legacy := OS.get_environment("APPDATA").path_join("Godot/app_userdata/Latency Tester/results")
+		var legacy := OS.get_data_dir().path_join("Godot/app_userdata/Latency Tester/results")
 		storage_error = Store.migrate_results(base, legacy)
 	# Don't merge input events until the next frame. This reduces avoidable delay,
 	# but it cannot remove delays in the controller, OS, renderer or monitor.
 	Input.use_accumulated_input = false
-	Engine.max_fps = 0
+	Engine.max_fps = MENU_FPS
 	get_window().min_size = Vector2i(880, 624)
 	_build_ui()
 	_refresh_devices()
@@ -113,11 +122,13 @@ func _ready() -> void:
 	fullscreen_check.toggled.connect(func(_value: bool) -> void: _save_settings())
 	vsync_check.toggled.connect(func(_value: bool) -> void: _save_settings())
 	if not storage_error.is_empty():
-		_set_notice(storage_error)
+		_set_notice(storage_error, ERROR_TEXT)
 	# Signals are notifications: connect() says which function should receive one.
 	Input.joy_connection_changed.connect(_device_changed)
 	RenderingServer.frame_pre_draw.connect(_before_draw)
 	get_window().focus_exited.connect(_focus_lost)
+	get_tree().set_auto_accept_quit(false)
+	get_window().close_requested.connect(_close_requested)
 
 func _load_settings() -> void:
 	# Test instances leave this empty, so they cannot change your preferences.
@@ -127,8 +138,8 @@ func _load_settings() -> void:
 	if config.load(settings_path) != OK:
 		return
 	var trials = config.get_value("benchmark", "trials", 10)
-	if trials is int or trials is float:
-		count_edit.value = clampi(int(trials), 1, 200)
+	if (trials is int or trials is float) and is_finite(float(trials)):
+		count_edit.value = clampf(float(trials), 1.0, 200.0)
 	var fullscreen = config.get_value("benchmark", "fullscreen", true)
 	var vsync = config.get_value("benchmark", "vsync", false)
 	if fullscreen is bool:
@@ -147,9 +158,9 @@ func _save_settings() -> void:
 	if error == OK:
 		error = config.save(settings_path)
 	if error != OK:
-		_set_notice("Could not save settings. Your benchmark results are unaffected.")
+		_set_notice("Could not save settings.", ERROR_TEXT)
 
-func _label(text: String, size: int = 16, color: Color = Color.WHITE) -> Label:
+func _label(text: String, size: int = 16, color: Color = UI.TEXT) -> Label:
 	# A factory helper keeps shared text styling in one place.
 	var label := Label.new()
 	label.text = text
@@ -158,146 +169,127 @@ func _label(text: String, size: int = 16, color: Color = Color.WHITE) -> Label:
 	label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	return label
 
+func _heading(text: String, size: int, color: Color = UI.TEXT) -> Label:
+	var label := _label(text, size, color)
+	label.theme_type_variation = &"Heading"
+	return label
+
 func _button(text: String, action: Callable, height: int = 42) -> Button:
-	# A Callable is a function passed as a value. Run it when this button is pressed.
 	var button := Button.new()
 	button.text = text
 	button.custom_minimum_size.y = height
-	button.focus_mode = Control.FOCUS_ALL
+	if height < 40:
+		button.theme_type_variation = &"CompactButton"
 	button.pressed.connect(action)
-	_style_button(button, height < 40)
 	return button
 
-func _style_button(button: Button, compact: bool = false, primary: bool = false) -> void:
-	# Every state uses identical padding. Otherwise Godot's fallback hover_pressed
-	# style can shift checkbox text when the pointer moves over a checked control.
-	for state in ["normal", "hover", "pressed", "hover_pressed", "disabled"]:
-		var box := StyleBoxFlat.new()
-		box.set_corner_radius_all(8)
-		box.content_margin_left = 12
-		box.content_margin_right = 12
-		box.content_margin_top = 3 if compact else 8
-		box.content_margin_bottom = 3 if compact else 8
-		box.bg_color = Color("207557") if primary else Color("1d2b40")
-		if state in ["hover", "hover_pressed"]:
-			box.bg_color = Color("298c69") if primary else Color("304966")
-		elif state == "disabled":
-			box.bg_color = Color("172234")
-		button.add_theme_stylebox_override(state, box)
-	var focus := StyleBoxFlat.new()
-	focus.bg_color = Color.TRANSPARENT
-	focus.border_color = ACCENT
-	focus.set_border_width_all(2)
-	focus.set_corner_radius_all(8)
-	button.add_theme_stylebox_override("focus", focus)
-	button.add_theme_color_override("font_disabled_color", Color("75869a"))
-	button.add_theme_constant_override("h_separation", 8)
-	if button is CheckBox:
-		# Matching icon dimensions keep the caption in the same place when toggled.
-		for icon_name in ["checked", "unchecked", "checked_disabled", "unchecked_disabled"]:
-			var color := "#75869a" if icon_name.ends_with("disabled") else "#afc0d3"
-			var tick := '<path d="M4 8l3 3 5-6"/>' if icon_name.begins_with("checked") else ""
-			var icon := Image.new()
-			icon.load_svg_from_string('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><g fill="none" stroke="%s" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="1.5" width="13" height="13" rx="2"/>%s</g></svg>' % [color, tick])
-			button.add_theme_icon_override(icon_name, ImageTexture.create_from_image(icon))
-
 func _single_line(label: Label) -> void:
-	# Keep long names/messages from changing the layout. Their tooltips retain text.
 	label.autowrap_mode = TextServer.AUTOWRAP_OFF
 	label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 
+func _panel(fill: Color, horizontal: int, vertical: int, radius: int = 12) -> PanelContainer:
+	var panel := PanelContainer.new()
+	panel.add_theme_stylebox_override("panel", UI.box(fill, UI.BORDER, radius, horizontal, vertical))
+	return panel
+
 func _build_ui() -> void:
-	# Containers arrange their children automatically; no hard-coded text positions.
-	# Sections below build the theme, setup column, results column, and trial screen.
-	var app_theme := Theme.new()
-	app_theme.default_font_size = 16
-	var style := StyleBoxFlat.new()
-	style.bg_color = Color("1d2b40")
-	style.set_corner_radius_all(8)
-	style.content_margin_left = 12
-	style.content_margin_right = 12
-	style.content_margin_top = 8
-	style.content_margin_bottom = 8
-	app_theme.set_stylebox("normal", "Button", style)
-	var hover := style.duplicate()
-	hover.bg_color = Color("304966")
-	app_theme.set_stylebox("hover", "Button", hover)
-	app_theme.set_stylebox("pressed", "Button", hover)
-	var selected_style := StyleBoxFlat.new()
-	selected_style.bg_color = Color("193e37")
-	selected_style.set_corner_radius_all(4)
-	app_theme.set_stylebox("selected", "Tree", selected_style)
-	app_theme.set_stylebox("selected_focus", "Tree", selected_style)
-	theme = app_theme
-	# Tiny vector icons are drawn locally, so no downloaded images are required.
-	var icon_image := Image.new()
-	icon_image.load_svg_from_string('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24"><g fill="none" stroke="#f59aa8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/></g></svg>')
-	trash_icon = ImageTexture.create_from_image(icon_image)
+	theme = UI.make_theme()
+	var icon := Image.new()
+	icon.load_svg_from_string('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24"><g fill="none" stroke="#f1a6b0" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/></g></svg>')
+	trash_icon = ImageTexture.create_from_image(icon)
 	menu = MarginContainer.new()
 	menu.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	for side in ["left", "right", "top", "bottom"]:
 		menu.add_theme_constant_override("margin_" + side, 24)
 	add_child(menu)
 	var page := VBoxContainer.new()
-	# VBox stacks vertically; HBox places children beside each other.
-	page.add_theme_constant_override("separation", 8)
+	page.add_theme_constant_override("separation", 14)
 	menu.add_child(page)
-	# The reference card shares the header row rather than covering existing controls.
-	var header := HBoxContainer.new()
-	header.add_theme_constant_override("separation", 24)
-	page.add_child(header)
-	var introduction := VBoxContainer.new()
-	introduction.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	introduction.add_theme_constant_override("separation", 8)
-	header.add_child(introduction)
-	introduction.add_child(_label("Reaction Lab", 14, ACCENT))
-	introduction.add_child(_label("Controller reaction benchmark", 32))
-	introduction.add_child(_label("Choose a device. Wait for green. Press any button.", 16, MUTED))
-	header.add_child(_age_reference_card())
-	page.add_child(HSeparator.new())
+	_build_header(page)
 	var columns := HBoxContainer.new()
 	columns.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	columns.add_theme_constant_override("separation", 28)
+	columns.add_theme_constant_override("separation", 16)
 	page.add_child(columns)
+	_build_setup(columns)
+	_build_leaderboard(columns)
+
+	var footer := VBoxContainer.new()
+	footer.add_theme_constant_override("separation", 4)
+	page.add_child(footer)
+	notice = _label("", 14, ACCENT)
+	notice.custom_minimum_size.y = 20
+	_single_line(notice)
+	footer.add_child(notice)
+	footer.add_child(_label("Reaction times include display and input delay. Use the same display and settings for comparisons.", 13, MUTED))
+	_build_overlay()
+
+func _build_header(page: VBoxContainer) -> void:
+	var header := HBoxContainer.new()
+	header.add_theme_constant_override("separation", 14)
+	page.add_child(header)
+	var logo := TextureRect.new()
+	logo.texture = preload("res://icons/blue-dpad.png")
+	logo.custom_minimum_size = Vector2(52, 52)
+	logo.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	logo.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	logo.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	logo.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	header.add_child(logo)
+	var introduction := VBoxContainer.new()
+	introduction.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	introduction.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	introduction.add_theme_constant_override("separation", 3)
+	header.add_child(introduction)
+	introduction.add_child(_heading("Reaction Lab", 36))
+	introduction.add_child(_label("Compare controller, keyboard and mouse reaction times.", 15, MUTED))
+	header.add_child(_age_reference_card())
+
+func _build_setup(columns: HBoxContainer) -> void:
+	var panel := _panel(UI.SURFACE, 18, 16)
+	panel.custom_minimum_size.x = 324
+	columns.add_child(panel)
 	var setup := VBoxContainer.new()
-	# LEFT COLUMN: name, trial count, input selection, and display settings.
-	setup.custom_minimum_size.x = 340
-	setup.add_theme_constant_override("separation", 8)
-	columns.add_child(setup)
-	setup.add_child(_label("New benchmark", 14, ACCENT))
+	setup.add_theme_constant_override("separation", 9)
+	panel.add_child(setup)
+	setup.add_child(_heading("New benchmark", 23))
 	setup.add_child(_label("Benchmark name", 14, MUTED))
 	name_edit = LineEdit.new()
 	name_edit.placeholder_text = "Example: Xbox wired"
 	name_edit.max_length = 100
+	name_edit.custom_minimum_size.y = 38
 	setup.add_child(name_edit)
+
 	var trial_row := HBoxContainer.new()
 	setup.add_child(trial_row)
-	var trial_label := _label("Trials to complete", 14, MUTED)
+	var trial_label := _label("Scored trials", 14, MUTED)
 	trial_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	trial_row.add_child(trial_label)
 	count_edit = SpinBox.new()
 	count_edit.min_value = 1
 	count_edit.max_value = 200
 	count_edit.value = 10
-	count_edit.custom_minimum_size.x = 112
+	count_edit.custom_minimum_size = Vector2(100, 36)
 	trial_row.add_child(count_edit)
+
 	setup.add_child(_label("Input device", 14, MUTED))
 	device_picker = OptionButton.new()
 	device_picker.fit_to_longest_item = false
 	device_picker.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	device_picker.custom_minimum_size.y = 38
 	device_picker.item_selected.connect(func(_index: int) -> void:
-		# This inline function is a small signal handler, sometimes called a lambda.
 		held_inputs.clear()
 		_update_device_info())
 	setup.add_child(device_picker)
 	device_info = _label("", 13, MUTED)
-	device_info.custom_minimum_size.y = 48
+	device_info.custom_minimum_size.y = 40
 	setup.add_child(device_info)
-	# A small LED and text confirm input without starting or recording a benchmark.
+
+	var check_panel := _panel(UI.INSET, 9, 5, 8)
+	setup.add_child(check_panel)
 	var input_check := HBoxContainer.new()
-	input_check.add_theme_constant_override("separation", 8)
-	setup.add_child(input_check)
+	input_check.add_theme_constant_override("separation", 7)
+	input_check.tooltip_text = "Check the selected device before starting a benchmark."
+	check_panel.add_child(input_check)
 	input_led = TextureRect.new()
 	input_led.custom_minimum_size = Vector2(20, 20)
 	input_led.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
@@ -307,44 +299,72 @@ func _build_ui() -> void:
 	led_off = _make_led(false)
 	led_on = _make_led(true)
 	input_led.texture = led_off
-	input_check_label = _label("Press a button to check this device", 13, MUTED)
+	input_check_label = _label("Press a key or button to check", 13, MUTED)
 	input_check_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_single_line(input_check_label)
 	input_check.add_child(input_check_label)
-	input_check.tooltip_text = "Lights up for the selected device's buttons, keys or triggers. No result is recorded."
+
+	setup.add_child(HSeparator.new())
+	setup.add_child(_heading("Benchmark display", 14, MUTED))
+	var display_options := HBoxContainer.new()
+	display_options.add_theme_constant_override("separation", 8)
+	setup.add_child(display_options)
 	fullscreen_check = CheckBox.new()
-	fullscreen_check.text = "Fullscreen during benchmark"
+	fullscreen_check.text = "Fullscreen"
 	fullscreen_check.button_pressed = true
-	_style_button(fullscreen_check)
-	setup.add_child(fullscreen_check)
+	fullscreen_check.custom_minimum_size.y = 34
+	fullscreen_check.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	fullscreen_check.tooltip_text = "Use the entire screen during each benchmark."
+	display_options.add_child(fullscreen_check)
 	vsync_check = CheckBox.new()
 	vsync_check.text = "VSync"
-	vsync_check.tooltip_text = "May add display delay. Keep this setting the same across comparisons."
-	_style_button(vsync_check)
-	setup.add_child(vsync_check)
-	start_button = _button("Start benchmark  →", _start_run, 48)
-	_style_button(start_button, false, true)
-	setup.add_child(start_button)
-	retry_button = _button("Retry save", _save_pending)
+	vsync_check.custom_minimum_size.y = 34
+	vsync_check.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	vsync_check.tooltip_text = "May add display delay. Use the same setting when comparing devices."
+	display_options.add_child(vsync_check)
+
+	var gap := Control.new()
+	gap.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	setup.add_child(gap)
+	setup.add_child(_label("Wait for green before pressing. Early presses repeat the trial. Esc cancels.", 14, MUTED))
+	var actions := HBoxContainer.new()
+	actions.add_theme_constant_override("separation", 8)
+	setup.add_child(actions)
+	start_button = _button("Start benchmark  →", _start_run, 46)
+	start_button.theme_type_variation = &"PrimaryButton"
+	start_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	actions.add_child(start_button)
+	retry_button = _button("Retry save", _save_pending, 46)
 	retry_button.hide()
-	setup.add_child(retry_button)
+	actions.add_child(retry_button)
+
+func _build_leaderboard(columns: HBoxContainer) -> void:
+	var panel := _panel(UI.SURFACE, 16, 16)
+	panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	columns.add_child(panel)
 	var results := VBoxContainer.new()
-	# RIGHT COLUMN: fixed-size pages prevent long histories from adding scrollbars.
-	results.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	results.add_theme_constant_override("separation", 8)
-	columns.add_child(results)
-	results.add_child(_label("Local leaderboard", 14, ACCENT))
-	results.add_child(_label("Lowest average first · each benchmark saved separately", 14, MUTED))
+	panel.add_child(results)
+	var heading_row := HBoxContainer.new()
+	results.add_child(heading_row)
+	var heading := _heading("Leaderboard", 23)
+	heading.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	heading_row.add_child(heading)
+	board_sort_label = _label("Lowest average first", 13, MUTED)
+	board_sort_label.autowrap_mode = TextServer.AUTOWRAP_OFF
+	heading_row.add_child(board_sort_label)
+
 	board = Tree.new()
-	board.custom_minimum_size.y = 213
+	board.custom_minimum_size.y = 196
+	board.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	board.columns = 4
 	board.hide_root = true
-	# Tree requires a root item; hide it so the user sees only benchmark rows.
 	board.select_mode = Tree.SELECT_ROW
 	board.scroll_horizontal_enabled = false
 	board.scroll_vertical_enabled = false
 	board.column_titles_visible = true
 	board.set_column_title(0, "Benchmark")
+	board.set_column_title_alignment(0, HORIZONTAL_ALIGNMENT_LEFT)
 	board.set_column_title(1, "Average (ms)")
 	board.set_column_title(2, "Trials")
 	for column in [1, 2, 3]:
@@ -352,59 +372,84 @@ func _build_ui() -> void:
 	board.set_column_custom_minimum_width(1, 110)
 	board.set_column_custom_minimum_width(2, 52)
 	board.set_column_custom_minimum_width(3, 36)
-	board.add_theme_constant_override("v_separation", 4)
 	board.item_selected.connect(_show_record)
 	board.button_clicked.connect(_trash_clicked)
 	results.add_child(board)
+	board_empty = _label("Complete a benchmark to see your results here.", 15, MUTED)
+	board_empty.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	board_empty.offset_top = 26
+	board_empty.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	board_empty.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	board_empty.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	board.add_child(board_empty)
+
 	var paging := HBoxContainer.new()
 	results.add_child(paging)
-	previous_button = _button("←", func() -> void: _change_page(-1), 30)
+	previous_button = _button("‹", func() -> void: _change_page(-1), 32)
+	previous_button.custom_minimum_size.x = 42
 	previous_button.tooltip_text = "Previous five results"
 	paging.add_child(previous_button)
 	board_page_label = _label("", 13, MUTED)
 	board_page_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	board_page_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	paging.add_child(board_page_label)
-	next_button = _button("→", func() -> void: _change_page(1), 30)
+	next_button = _button("›", func() -> void: _change_page(1), 32)
+	next_button.custom_minimum_size.x = 42
 	next_button.tooltip_text = "Next five results"
 	paging.add_child(next_button)
-	detail = _label("", 14, MUTED)
-	detail.custom_minimum_size.y = 64
+
+	var metrics := HBoxContainer.new()
+	metrics.add_theme_constant_override("separation", 8)
+	results.add_child(metrics)
+	for title in ["Average", "Median", "Fastest", "Variation (SD)"]:
+		var metric_panel := _panel(UI.INSET, 9, 6, 8)
+		metric_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		metrics.add_child(metric_panel)
+		var metric := VBoxContainer.new()
+		metric.add_theme_constant_override("separation", 1)
+		metric_panel.add_child(metric)
+		metric.add_child(_label(title, 13, MUTED))
+		var value := _heading("—", 21, ACCENT if title == "Average" else UI.TEXT)
+		_single_line(value)
+		metric.add_child(value)
+		metric_values.append(value)
+
+	detail = _label("", 13, MUTED)
+	detail.custom_minimum_size.y = 40
 	results.add_child(detail)
-	trial_values = _label("", 13, ACCENT)
-	trial_values.custom_minimum_size.y = 20
+	trial_values = _label("", 14, UI.TEXT)
+	trial_values.custom_minimum_size.y = 42
+	trial_values.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_single_line(trial_values)
 	results.add_child(trial_values)
+
 	var trial_paging := HBoxContainer.new()
 	results.add_child(trial_paging)
-	trial_previous = _button("←", func() -> void: _change_trial_page(-1), 28)
+	trial_previous = _button("‹", func() -> void: _change_trial_page(-1), 32)
+	trial_previous.custom_minimum_size.x = 42
 	trial_previous.tooltip_text = "Previous ten trial times"
 	trial_paging.add_child(trial_previous)
-	trial_page_label = _label("", 12, MUTED)
+	trial_page_label = _label("", 13, MUTED)
 	trial_page_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	trial_page_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	trial_paging.add_child(trial_page_label)
-	trial_next = _button("→", func() -> void: _change_trial_page(1), 28)
+	trial_next = _button("›", func() -> void: _change_trial_page(1), 32)
+	trial_next.custom_minimum_size.x = 42
 	trial_next.tooltip_text = "Next ten trial times"
 	trial_paging.add_child(trial_next)
+
 	var files := HBoxContainer.new()
+	files.add_theme_constant_override("separation", 8)
 	results.add_child(files)
-	var open_button := _button("Open results folder ↗", func() -> void:
-		DirAccess.make_dir_recursive_absolute(results_folder)
-		OS.shell_open(ProjectSettings.globalize_path(results_folder)), 32)
+	var open_button := _button("Open results folder ↗", _open_results, 34)
 	open_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	files.add_child(open_button)
-	undo_button = _button("Undo trash", _undo_trash, 32)
+	undo_button = _button("Undo trash", _undo_trash, 34)
 	undo_button.disabled = true
 	files.add_child(undo_button)
-	notice = _label("Enter a benchmark name, choose a device, then select Start benchmark.", 14, ACCENT)
-	_single_line(notice)
-	page.add_child(notice)
-	page.add_child(HSeparator.new())
-	page.add_child(_label("Wait for green before pressing. Early presses repeat the trial. Press Esc to cancel.", 14, MUTED))
-	page.add_child(_label("Measures reaction time, including display and input delay. Use the same display and settings for comparisons.", 13, MUTED))
+
+func _build_overlay() -> void:
 	overlay = ColorRect.new()
-	# TRIAL SCREEN: this full-window rectangle covers the setup while a run is active.
 	overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	overlay.mouse_filter = Control.MOUSE_FILTER_STOP
 	add_child(overlay)
@@ -415,30 +460,38 @@ func _build_ui() -> void:
 	overlay.add_child(margin)
 	var cues := VBoxContainer.new()
 	cues.alignment = BoxContainer.ALIGNMENT_CENTER
-	cues.add_theme_constant_override("separation", 20)
+	cues.add_theme_constant_override("separation", 18)
 	margin.add_child(cues)
-	cue_progress = _label("", 18)
+	cue_progress = _heading("", 18)
 	_single_line(cue_progress)
-	cue = _label("", 64)
-	cue_detail = _label("", 20)
+	cue = _heading("", 88)
+	cue_detail = _label("", 22)
 	for label in [cue_progress, cue, cue_detail]:
 		label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 		cues.add_child(label)
 	overlay.hide()
 
-func _set_notice(text: String) -> void:
+func _open_results() -> void:
+	var error := DirAccess.make_dir_recursive_absolute(results_folder)
+	if error == OK:
+		error = OS.shell_open(ProjectSettings.globalize_path(results_folder))
+	if error != OK:
+		_set_notice("Could not open the results folder (error %s)." % error, ERROR_TEXT)
+
+func _set_notice(text: String, color: Color = ACCENT) -> void:
 	# Keep the full message available on hover if its visible line is shortened.
 	notice.text = text
 	notice.tooltip_text = text
+	notice.add_theme_color_override("font_color", color)
 
 func _refresh_devices() -> void:
 	# Dropdown metadata stores stable device IDs, not the dropdown row number.
 	# -1 means keyboard and -2 means mouse; nonnegative IDs belong to controllers.
 	var previous := _selected_device() if device_picker.item_count > 0 else -99
 	device_picker.clear()
-	device_picker.add_item("Keyboard (including USB buttons)")
+	device_picker.add_item("Keyboard")
 	device_picker.set_item_metadata(0, -1)
-	device_picker.add_item("Mouse (including USB buttons)")
+	device_picker.add_item("Mouse")
 	device_picker.set_item_metadata(1, -2)
 	for device in Input.get_connected_joypads():
 		device_picker.add_item(Input.get_joy_name(device) + "  (#%d)" % device)
@@ -454,15 +507,20 @@ func _selected_device() -> int:
 	return int(device_picker.get_selected_metadata())
 
 func _device_metadata() -> Dictionary:
-	# A Dictionary is a set of named values, like {"name": "Xbox", "vendor_id": 123}.
 	var device := _selected_device()
 	if device < 0:
 		return {"name": "Keyboard" if device == -1 else "Mouse", "backend": "OS keyboard / mouse events"}
-	var info := Input.get_joy_info(device).duplicate()
-	info["name"] = Input.get_joy_name(device)
-	info["guid"] = Input.get_joy_guid(device)
-	info["mapped"] = Input.is_joy_known(device)
-	return info
+	return _controller_metadata(Input.get_joy_name(device), Input.get_joy_info(device), Input.is_joy_known(device))
+
+func _controller_metadata(model: String, info: Dictionary, mapped: bool) -> Dictionary:
+	# Explicitly select model information. The backend can also expose device serial numbers.
+	return {
+		"name": model,
+		"vendor_id": int(info.get("vendor_id", 0)),
+		"product_id": int(info.get("product_id", 0)),
+		"backend": "XInput" if info.has("xinput_index") else "SDL input",
+		"mapped": mapped,
+	}
 
 func _update_device_info() -> void:
 	# Show device identification and reset the input-check flash on selection changes.
@@ -470,7 +528,7 @@ func _update_device_info() -> void:
 	if _selected_device() < 0:
 		device_info.text = "Use any key except Esc." if _selected_device() == -1 else "Use any mouse button. Scrolling does not count."
 	else:
-		device_info.text = "Vendor / product ID: %04X / %04X · %s\nUse any button, D-pad direction or trigger." % [int(info.get("vendor_id", 0)), int(info.get("product_id", 0)), "XInput" if info.has("xinput_index") else "SDL input"]
+		device_info.text = "%s · USB IDs %04X / %04X\nUse a button, D-pad direction or trigger." % [info.backend, info.vendor_id, info.product_id]
 	device_info.tooltip_text = JSON.stringify(info, "  ")
 	device_picker.tooltip_text = str(info.name)
 	input_flash_until = 0
@@ -478,13 +536,15 @@ func _update_device_info() -> void:
 
 func _device_changed(device: int, connected: bool) -> void:
 	# Cancel only when the device being tested disappears; unrelated hotplug is safe.
+	if not _run_in_progress():
+		if device == _selected_device() and not connected:
+			held_inputs.clear()
+		_refresh_devices()
+		return
+	refresh_devices_on_return = true
 	if device == _selected_device() and not connected:
-		if phase != Phase.IDLE and phase != Phase.COMPLETE:
-			_cancel("The selected device disconnected. Benchmark cancelled.")
 		held_inputs.clear()
-		_refresh_devices()
-	elif phase == Phase.IDLE or phase == Phase.COMPLETE:
-		_refresh_devices()
+		_cancel("The selected device disconnected. Benchmark cancelled.")
 
 func _event_button(event: InputEvent) -> Dictionary:
 	# Convert different event classes into one common {id, pressed} shape.
@@ -509,8 +569,11 @@ func _event_button(event: InputEvent) -> Dictionary:
 func _input(event: InputEvent) -> void:
 	# Take the timestamp FIRST, before UI updates or other work can delay it.
 	var received_us := Time.get_ticks_usec()
-	if event is InputEventKey and event.keycode == KEY_ESCAPE:
-		if event.pressed and phase != Phase.IDLE and phase != Phase.COMPLETE:
+	if event is InputEventKey and (event.keycode == KEY_ESCAPE or event.physical_keycode == KEY_ESCAPE):
+		if _run_in_progress():
+			get_viewport().set_input_as_handled()
+			if not event.pressed:
+				return
 			_cancel("Benchmark cancelled. Saved results are unchanged.")
 		return
 	var button := _event_button(event)
@@ -522,7 +585,7 @@ func _input(event: InputEvent) -> void:
 		held_inputs[button.id] = true
 	else:
 		held_inputs.erase(button.id)
-	if phase in [Phase.IDLE, Phase.COMPLETE]:
+	if not _run_in_progress():
 		if button.pressed and not was_held:
 			input_flash_until = received_us + INPUT_FLASH_US
 		_refresh_input_indicator(received_us)
@@ -543,7 +606,7 @@ func _input(event: InputEvent) -> void:
 		var elapsed := (received_us - green_us) / 1000.0
 		# Divide microseconds by 1,000 to store milliseconds as a decimal number.
 		samples.append(elapsed)
-		sample_buttons.append(button.id)
+		sample_buttons.append("keyboard" if event is InputEventKey else button.id)
 		_feedback("%.1f ms" % elapsed, "Trial recorded. " + _release_instruction(), received_us)
 
 func _snapshot_held() -> void:
@@ -567,12 +630,13 @@ func _snapshot_held() -> void:
 func _start_run() -> void:
 	# Validate before changing screens. Preserve an unsaved completed run on failure.
 	if not pending_record.is_empty():
-		_set_notice("Select Retry save before starting another benchmark.")
+		_set_notice("Select Retry save before starting another benchmark.", ERROR_TEXT)
 		return
 	if name_edit.text.strip_edges().is_empty():
-		_set_notice("Enter a benchmark name first.")
+		_set_notice("Enter a benchmark name first.", ERROR_TEXT)
 		name_edit.grab_focus()
 		return
+	count_edit.apply()
 	if get_viewport().gui_get_focus_owner():
 		get_viewport().gui_get_focus_owner().release_focus()
 	run_name = name_edit.text.strip_edges()
@@ -585,6 +649,8 @@ func _start_run() -> void:
 	false_starts = 0
 	timeouts = 0
 	_snapshot_held()
+	menu_window_mode = DisplayServer.window_get_mode()
+	Engine.max_fps = 0
 	DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_ENABLED if vsync_check.button_pressed else DisplayServer.VSYNC_DISABLED)
 	if fullscreen_check.button_pressed:
 		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_FULLSCREEN)
@@ -609,9 +675,15 @@ func _begin_release() -> void:
 func _process(delta: float) -> void:
 	# delta is time since the last frame in seconds. Use the monotonic clock for
 	# deadlines; adding frame deltas would unnecessarily tie the stopwatch to FPS.
+	if not _run_in_progress() and input_flash_until == 0:
+		return
 	var now := Time.get_ticks_usec()
-	if menu.visible:
+	if not _run_in_progress():
+		if now < input_flash_until:
+			return
+		input_flash_until = 0
 		_refresh_input_indicator(now)
+		return
 	if phase == Phase.RELEASE:
 		if not held_inputs.is_empty():
 			release_since = 0
@@ -654,12 +726,26 @@ func _restore_menu() -> void:
 	# Leave the test's fullscreen mode and restore menu VSync to limit idle GPU work.
 	overlay.hide()
 	menu.show()
-	if fullscreen_check.button_pressed:
-		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_WINDOWED)
+	if fullscreen_check.button_pressed and DisplayServer.window_get_mode() != menu_window_mode:
+		DisplayServer.window_set_mode(menu_window_mode)
+	Engine.max_fps = MENU_FPS
 	DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_ENABLED)
+	if refresh_devices_on_return:
+		refresh_devices_on_return = false
+		_refresh_devices()
+	else:
+		_refresh_input_indicator(Time.get_ticks_usec())
+
+func _run_in_progress() -> bool:
+	return phase != Phase.IDLE and phase != Phase.COMPLETE
+
+func _last_trial_recorded() -> bool:
+	return phase == Phase.FEEDBACK and samples.size() >= target
 
 func _cancel(message: String) -> void:
-	# Cancel affects this unfinished run only. Previously saved JSON stays untouched.
+	if _last_trial_recorded():
+		_complete_run()
+		return
 	phase = Phase.IDLE
 	input_flash_until = 0
 	held_inputs.clear()
@@ -668,10 +754,28 @@ func _cancel(message: String) -> void:
 
 func _focus_lost() -> void:
 	# An interrupted run is not comparable. Also clear stale held keys after alt-tab.
-	if phase in [Phase.RELEASE, Phase.WAIT, Phase.PENDING_GREEN, Phase.GO, Phase.FEEDBACK]:
+	held_inputs.clear()
+	input_flash_until = 0
+	if _run_in_progress():
 		_cancel("You switched away from the app. Benchmark cancelled to keep results comparable.")
 	else:
-		held_inputs.clear()
+		_refresh_input_indicator(Time.get_ticks_usec())
+
+func _close_requested() -> void:
+	if _last_trial_recorded():
+		_complete_run()
+	if pending_record.is_empty():
+		get_tree().quit()
+		return
+	if close_confirmation == null:
+		close_confirmation = ConfirmationDialog.new()
+		close_confirmation.title = "Unsaved benchmark"
+		close_confirmation.dialog_text = "This result is still waiting to be saved. Keep the app open to retry."
+		close_confirmation.ok_button_text = "Close without saving"
+		close_confirmation.cancel_button_text = "Keep open"
+		close_confirmation.confirmed.connect(func() -> void: get_tree().quit())
+		add_child(close_confirmation)
+	close_confirmation.popup_centered()
 
 func _complete_run() -> void:
 	# duplicate() takes a snapshot; clearing samples for a future run must not
@@ -700,11 +804,13 @@ func _save_pending() -> void:
 	# The unique ID lets the leaderboard find this run even among duplicate names.
 	var error: String = Store.save_run(pending_record, results_folder)
 	if not error.is_empty():
-		_set_notice(error)
+		_set_notice(error, ERROR_TEXT)
+		start_button.disabled = true
 		retry_button.show()
 		return
 	_set_notice("Result saved · Average: %.1f ms · Trials: %d · Early presses: %d · %s" % [pending_record.stats.mean_ms, pending_record.samples_ms.size(), pending_record.false_starts, pending_record.name])
 	pending_record = {}
+	start_button.disabled = false
 	retry_button.hide()
 	phase = Phase.IDLE
 	_refresh_board(saved_id)
@@ -725,8 +831,9 @@ func _refresh_board(preferred_run_id: String = "", preferred_filename: String = 
 				board_page = int(i / float(PAGE_SIZE))
 				break
 	_render_board(preferred_index)
-	if loaded.skipped > 0:
-		_set_notice(notice.text + " · Unreadable result files skipped: %d. Files are unchanged." % loaded.skipped)
+	board_sort_label.text = "Unreadable files: %d" % loaded.skipped if loaded.skipped else "Lowest average first"
+	board_sort_label.tooltip_text = "Unreadable result files were skipped." if loaded.skipped else "Results are ranked by average reaction time."
+	board_sort_label.add_theme_color_override("font_color", ERROR_TEXT if loaded.skipped else MUTED)
 
 func _render_board(preferred_index: int = -1) -> void:
 	# Rebuild only five visible rows. board.clear() removes UI rows, not result files.
@@ -739,6 +846,7 @@ func _render_board(preferred_index: int = -1) -> void:
 		var item := board.create_item(root)
 		var record: Dictionary = records[i]
 		item.set_text(0, "%d. %s" % [i + 1, record.name])
+		item.set_tooltip_text(0, record.name)
 		item.set_text(1, "%.1f" % record.stats.mean_ms)
 		item.set_text(2, str(record.samples_ms.size()))
 		item.set_text_alignment(1, HORIZONTAL_ALIGNMENT_RIGHT)
@@ -748,14 +856,25 @@ func _render_board(preferred_index: int = -1) -> void:
 		item.add_button(3, trash_icon, 0, false, "Move this result to trash. Use Undo trash to restore it.")
 		if i == preferred_index:
 			preferred_item = item
-	board_page_label.text = "No saved results" if records.is_empty() else "Results %d–%d of %d" % [first + 1, mini(first + PAGE_SIZE, records.size()), records.size()]
+	var last := mini(first + PAGE_SIZE, records.size())
+	if records.is_empty():
+		board_page_label.text = "No saved results"
+	elif last == first + 1:
+		board_page_label.text = "Result %d of %d" % [last, records.size()]
+	else:
+		board_page_label.text = "Results %d–%d of %d" % [first + 1, last, records.size()]
+	board_empty.visible = records.is_empty()
 	previous_button.disabled = board_page == 0
 	next_button.disabled = first + PAGE_SIZE >= records.size()
 	if root.get_first_child():
 		(preferred_item if preferred_item else root.get_first_child()).select(0)
 		_show_record()
 	else:
-		detail.text = "No results yet.\nComplete a benchmark to see your reaction times here."
+		for value in metric_values:
+			value.text = "—"
+			value.tooltip_text = ""
+		detail.text = ""
+		detail.tooltip_text = ""
 		_render_trials()
 
 func _change_page(direction: int) -> void:
@@ -774,15 +893,16 @@ func _show_record() -> void:
 	var stats: Dictionary = record.stats
 	var date := str(record.get("created_at", "")).replace("T", " ").left(16)
 	date = "Undated" if date.is_empty() else date + " UTC"
-	# Build three short lines rather than one hard-to-read formatting expression.
-	# %.1f prints one decimal place; %d prints an integer; %s inserts text.
-	var summary := "Average %.1f ms · Median %.1f ms · Fastest %.1f ms" % [stats.mean_ms, stats.median_ms, stats.best_ms]
-	var spread := "Variation %.1f ms (SD) · Early presses %d · Timeouts %d" % [stats.stddev_ms, int(record.get("false_starts", 0)), int(record.get("timeouts", 0))]
+	var times := [stats.mean_ms, stats.median_ms, stats.best_ms, stats.stddev_ms]
+	for i in times.size():
+		metric_values[i].text = "%.1f ms" % times[i]
+		metric_values[i].tooltip_text = metric_values[i].text
+	var attempts := "Early presses %d · Timeouts %d" % [record.false_starts, record.timeouts]
 	var sync := "on" if record.get("vsync", false) else "off"
 	var mode := "Fullscreen" if record.get("fullscreen", false) else "Windowed"
 	var display := "VSync %s · %s · %s · %s" % [sync, mode, _format_refresh_rate(record.get("refresh_hz")), date]
-	detail.text = "\n".join([summary, spread, display])
-	detail.tooltip_text = "%s\n%s\n%s\nAverage: Arithmetic mean of completed trials.\nMedian: Middle reaction time.\nFastest: Shortest reaction time.\nVariation (SD): Standard deviation; lower means more consistent times." % [str(record.name), str(record.get("device", {}).get("name", "Unknown device")), "Fullscreen" if record.get("fullscreen", false) else "Windowed"]
+	detail.text = "\n".join([attempts, display])
+	detail.tooltip_text = "%s\n%s\n%s\nVariation (SD) is the standard deviation of the trial times." % [record.name, record.device.get("name", "Unknown device"), detail.text]
 	_render_trials()
 
 func _format_refresh_rate(value: Variant) -> String:
@@ -794,19 +914,27 @@ func _format_refresh_rate(value: Variant) -> String:
 func _render_trials() -> void:
 	# Show a slice of the sample array; the original array always retains every trial.
 	if selected_record < 0:
-		trial_values.text = "Individual trial times will appear here."
+		trial_values.text = ""
+		trial_values.tooltip_text = ""
 		trial_page_label.text = "Trials · milliseconds"
 		trial_previous.disabled = true
 		trial_next.disabled = true
 		return
 	var values: Array = records[selected_record].samples_ms
 	var first := trial_page * TRIAL_PAGE_SIZE
-	var texts := PackedStringArray()
-	for i in range(first, mini(first + TRIAL_PAGE_SIZE, values.size())):
-		texts.append("%.1f" % values[i])
-	trial_values.text = "  ·  ".join(texts)
+	var last := mini(first + TRIAL_PAGE_SIZE, values.size())
+	var rows := PackedStringArray()
+	for row_start in range(first, last, 5):
+		var times := PackedStringArray()
+		for i in range(row_start, mini(row_start + 5, last)):
+			times.append("%.1f" % values[i])
+		rows.append("     ·     ".join(times))
+	trial_values.text = "\n".join(rows)
 	trial_values.tooltip_text = trial_values.text
-	trial_page_label.text = "Trials %d–%d of %d · ms" % [first + 1, mini(first + TRIAL_PAGE_SIZE, values.size()), values.size()]
+	if last == first + 1:
+		trial_page_label.text = "Trial %d of %d · ms" % [last, values.size()]
+	else:
+		trial_page_label.text = "Trials %d–%d of %d · ms" % [first + 1, last, values.size()]
 	trial_previous.disabled = trial_page == 0
 	trial_next.disabled = first + TRIAL_PAGE_SIZE >= values.size()
 
@@ -825,7 +953,7 @@ func _trash_clicked(item: TreeItem, column: int, _id: int, mouse_button: int) ->
 	var filename: String = record._filename
 	var error: String = Store.trash_run(filename, results_folder)
 	if not error.is_empty():
-		_set_notice(error)
+		_set_notice(error, ERROR_TEXT)
 		return
 	last_trashed = filename
 	undo_button.disabled = false
@@ -838,7 +966,7 @@ func _undo_trash() -> void:
 		return
 	var error: String = Store.restore_run(last_trashed, results_folder)
 	if not error.is_empty():
-		_set_notice(error)
+		_set_notice(error, ERROR_TEXT)
 		return
 	var restored_filename := last_trashed
 	last_trashed = ""
@@ -875,7 +1003,7 @@ func _refresh_input_indicator(now: int) -> void:
 		return
 	input_check_active = active
 	input_led.texture = led_on if active else led_off
-	input_check_label.text = "Input detected" if active else "Press a button to check this device"
+	input_check_label.text = "Input detected" if active else "Press a key or button to check"
 	input_check_label.add_theme_color_override("font_color", ACCENT if active else MUTED)
 
 
@@ -884,21 +1012,14 @@ func _age_reference_card() -> PanelContainer:
 	# not the four-choice task, not per-age predictions, and not controller latency.
 	# Source: Deary, Liewald & Nissan (2011), Table 1. n=50 per group. https://doi.org/10.3758/s13428-010-0024-1
 	# Keep the study's actual age bands: there are no data here for ages 26–44.
-	var card := PanelContainer.new()
-	card.custom_minimum_size.x = 405
+	var card := _panel(UI.SURFACE, 13, 8)
+	card.custom_minimum_size.x = 362
 	card.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	var box := StyleBoxFlat.new()
-	box.bg_color = Color("101c2a")
-	box.set_corner_radius_all(10)
-	box.content_margin_left = 12
-	box.content_margin_right = 12
-	box.content_margin_top = 8
-	box.content_margin_bottom = 8
-	card.add_theme_stylebox_override("panel", box)
+	card.tooltip_text = "Published group averages from a different keyboard test setup. Source: Deary, Liewald and Nissan (2011), Table 1."
 	var content := VBoxContainer.new()
 	content.add_theme_constant_override("separation", 3)
 	card.add_child(content)
-	content.add_child(_label("Average visual reaction time by age", 14, ACCENT))
+	content.add_child(_heading("Visual reaction averages by age", 14, MUTED))
 	var groups := HBoxContainer.new()
 	groups.add_theme_constant_override("separation", 12)
 	content.add_child(groups)
@@ -913,5 +1034,5 @@ func _age_reference_card() -> PanelContainer:
 		group.add_theme_constant_override("separation", 0)
 		groups.add_child(group)
 		group.add_child(_label(reference.age, 12, MUTED))
-		group.add_child(_label("%.1f ms" % reference.mean_ms, 21))
+		group.add_child(_heading("%.1f ms" % reference.mean_ms, 19))
 	return card

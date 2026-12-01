@@ -1,6 +1,7 @@
 extends SceneTree
 const Store = preload("res://benchmark_store.gd")
 var capture_dir := ""
+var overflow_count := 0
 
 func _initialize() -> void:
 	call_deferred("capture")
@@ -18,6 +19,7 @@ func check_bounds(node: Node, viewport: Vector2, context: String) -> void:
 	if node is Control and node.is_visible_in_tree() and (node is Label or node is Button or node is Tree):
 		var rect: Rect2 = node.get_global_rect()
 		if rect.end.y > viewport.y - 12 or rect.end.x > viewport.x - 12:
+			overflow_count += 1
 			push_error("UI bounds overflow in %s: %s at %s" % [context, node.name, rect])
 	for child in node.get_children():
 		check_bounds(child, viewport, context)
@@ -26,7 +28,7 @@ func capture() -> void:
 	capture_dir = "res://tests/review-" + str(Time.get_unix_time_from_system()).replace(".", "_")
 	DirAccess.make_dir_recursive_absolute(capture_dir)
 	var app = load("res://main.tscn").instantiate()
-	app.results_folder = "user://test_artifacts/visual-" + Crypto.new().generate_random_bytes(6).hex_encode()
+	app.results_folder = capture_dir.path_join("fixtures")
 	root.add_child(app)
 	await shot("empty.png")
 	for i in range(8):
@@ -54,4 +56,4 @@ func capture() -> void:
 	app._paint(Color("087f50"), "PRESS", "Press any button on your selected device.")
 	await shot("green.png")
 	print("CAPTURES: ", ProjectSettings.globalize_path(capture_dir))
-	quit()
+	quit(1 if overflow_count else 0)

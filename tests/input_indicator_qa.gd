@@ -23,7 +23,7 @@ func button(down: bool, device: int = 77, index: int = 0) -> InputEventJoypadBut
 
 func run() -> void:
 	var app = load("res://main.tscn").instantiate()
-	app.results_folder = "user://test_artifacts/led-" + Crypto.new().generate_random_bytes(6).hex_encode()
+	app.results_folder = "res://tests/review-input-" + Crypto.new().generate_random_bytes(6).hex_encode()
 	root.add_child(app)
 	await process_frame
 	app.set_process(false)

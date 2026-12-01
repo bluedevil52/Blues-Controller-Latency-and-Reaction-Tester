@@ -2,7 +2,7 @@ extends SceneTree
 
 ## Storage QA
 ##
-## These checks use one fresh user:// folder per run.  The fixtures are kept on
+## These checks use one fresh project-local folder per run. The fixtures are kept on
 ## disk so a failed check can be inspected later; this script never removes
 ## files and never touches the real application data folder.
 const Store = preload("res://benchmark_store.gd")
@@ -34,7 +34,7 @@ func _initialize() -> void:
 func run() -> void:
 	# A random folder prevents this QA from colliding with another test run.
 	var token := Crypto.new().generate_random_bytes(8).hex_encode()
-	var fixture := "user://test_artifacts/storage-" + token
+	var fixture := "res://tests/review-storage-" + token
 	var legacy := fixture.path_join("legacy-results")
 	var destination := fixture.path_join("new-data")
 	# migrate_results receives the old results directory itself (the old app
@@ -78,6 +78,16 @@ func run() -> void:
 	# be a no-op as well.
 	check(Store.migrate_results(destination, legacy).is_empty(), "Completed migration is idempotent")
 	check(FileAccess.file_exists(destination.path_join("legacy_migration_complete")), "Migration marker is written")
+	var retry_destination := fixture.path_join("retry-data")
+	var retry_results := retry_destination.path_join("results")
+	DirAccess.make_dir_recursive_absolute(retry_results.path_join("trash"))
+	write_text(retry_results.path_join("trash").path_join(original_result), make_record("Previously imported", 200.0))
+	check(Store.migrate_results(retry_destination, legacy).is_empty() and not FileAccess.file_exists(retry_results.path_join(original_result)), "Retrying migration does not resurrect a previously trashed result")
+	write_text(retry_results.path_join("uppercase.JSON"), make_record("Uppercase extension", 195.0))
+	write_text(retry_results.path_join("incomplete.json.tmp"), "{unfinished")
+	var loaded: Dictionary = Store.load_runs(retry_results)
+	check(loaded.records.size() == 2 and loaded.skipped == 0, "Uppercase JSON loads and unfinished writes stay out of the leaderboard")
+	check(Store.trash_run("uppercase.JSON", retry_results).is_empty() and Store.restore_run("uppercase.JSON", retry_results).is_empty(), "Uppercase JSON supports trash and Undo")
 
 	# Give the real scene isolated paths so settings QA cannot alter preferences.
 	var settings_path := fixture.path_join("settings.cfg")
@@ -102,7 +112,7 @@ func run() -> void:
 	check(int(reopened.count_edit.value) == 37, "Saved trial count reloads")
 	check(not reopened.fullscreen_check.button_pressed, "Saved windowed setting reloads")
 	check(reopened.vsync_check.button_pressed, "Saved VSync setting reloads")
-	check(not settings_path.begins_with("user://") or settings_path.contains("storage-"), "Settings QA uses an isolated fixture path")
+	check(settings_path.begins_with("res://tests/review-storage-"), "Settings QA uses an isolated fixture path")
 
 	print("RESULT: %d passed; %d failures. Fixtures retained at %s" % [passed, failures, ProjectSettings.globalize_path(fixture)])
 	quit(1 if failures else 0)

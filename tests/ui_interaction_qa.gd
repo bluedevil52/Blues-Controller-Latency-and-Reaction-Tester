@@ -68,7 +68,7 @@ func run() -> void:
 	output_dir = "res://tests/ui-pass-" + str(Time.get_unix_time_from_system()).replace(".", "_")
 	DirAccess.make_dir_recursive_absolute(output_dir)
 	app = load("res://main.tscn").instantiate()
-	app.results_folder = "user://test_artifacts/ui-" + Crypto.new().generate_random_bytes(6).hex_encode()
+	app.results_folder = output_dir.path_join("fixtures")
 	root.add_child(app)
 	root.notify_mouse_entered()
 	await shot("01-normal")
@@ -154,7 +154,16 @@ func run() -> void:
 	root.size = Vector2i(1100, 780)
 	app.retry_button.hide()
 	app.fullscreen_check.button_pressed = true
-	await click(app.start_button)
+	DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_MAXIMIZED)
+	await process_frame
+	app.start_button.grab_focus()
+	for pressed in [true, false]:
+		var enter := InputEventKey.new()
+		enter.keycode = KEY_ENTER
+		enter.physical_keycode = KEY_ENTER
+		enter.pressed = pressed
+		root.push_input(enter, true)
+		await process_frame
 	await shot("10-fullscreen-red")
 	check(DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_FULLSCREEN and app.overlay.color == app.WAIT_RED, "Fullscreen benchmark opens on red")
 	var escape := InputEventKey.new()
@@ -163,5 +172,6 @@ func run() -> void:
 	escape.pressed = true
 	root.push_input(escape, true)
 	check(app.phase == app.Phase.IDLE and not app.overlay.visible, "Escape exits fullscreen trial and restores menu")
+	check(DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_MAXIMIZED, "Leaving fullscreen restores the maximized window")
 	print("UI RESULT: %d checks, %d failures. CAPTURES: %s" % [checks, failures, ProjectSettings.globalize_path(output_dir)])
 	quit(1 if failures else 0)

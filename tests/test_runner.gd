@@ -55,7 +55,7 @@ func run() -> void:
 	check(Store.statistics([300.0, 100.0, 200.0]).median_ms == 200.0, "Odd median sorts samples")
 	check(Store.statistics([]).is_empty(), "Empty sample handling")
 	check(is_equal_approx(Store.statistics([100.0]).stddev_ms, 0.0), "Single trial standard deviation")
-	var folder := "user://test_artifacts/" + Crypto.new().generate_random_bytes(8).hex_encode()
+	var folder := "res://tests/review-regression-" + Crypto.new().generate_random_bytes(8).hex_encode()
 	var record := {"name": "Regression test", "samples_ms": [200.0, 300.0]}
 	check(Store.save_run(record, folder).is_empty(), "Save completed run")
 	check(Store.save_run(record, folder).is_empty(), "Same-name run saved independently")
@@ -84,12 +84,15 @@ func run() -> void:
 	app.set_process(false)
 	app.device_picker.select(0)
 	app.name_edit.text = "State machine test"
+	app.count_edit.get_line_edit().text = "11"
 	app.fullscreen_check.button_pressed = false
 	# Simulate buttons already held BEFORE starting, then release them one at a time.
 	app._input(key(true, KEY_A))
 	app._input(key(true, KEY_B))
 	app._start_run()
 	check(app.phase == app.Phase.RELEASE, "Run starts without binding")
+	check(app.target == 11, "Start applies the typed trial count even before focus leaves the field")
+	check(Engine.max_fps == 0, "Benchmark rendering stays uncapped")
 	check(app.overlay.color == app.WAIT_RED, "Initial release screen is already red")
 	app.release_since = 1
 	app._input(key(false, KEY_A))
@@ -108,6 +111,7 @@ func run() -> void:
 	green(app)
 	app._input(key(true, KEY_B))
 	check(app.samples.size() == 1 and abs(app.samples[0] - 250.0) < 20.0, "Any different key can score with input-callback timing")
+	check(app.sample_buttons[0] == "keyboard", "Saved keyboard trials contain no keycodes")
 	app._input(key(true, KEY_B))
 	check(app.samples.size() == 1, "Repeated press cannot double score")
 	app._input(key(false, KEY_B))
@@ -169,12 +173,15 @@ func run() -> void:
 	app.phase = app.Phase.WAIT
 	app._focus_lost()
 	check(app.phase == app.Phase.IDLE and not app.overlay.visible, "Focus loss cancels run")
+	check(Engine.max_fps == app.MENU_FPS, "Menu restores the frame cap")
 	app.device_picker.select(app.device_picker.item_count - 1)
 	app.phase = app.Phase.WAIT
 	app._device_changed(78, false)
-	check(app.phase == app.Phase.WAIT, "Unrelated controller disconnection does not cancel run")
+	check(app.phase == app.Phase.WAIT and app.refresh_devices_on_return, "Unrelated controller disconnection is deferred during a run")
 	app._device_changed(77, false)
-	check(app.phase == app.Phase.IDLE, "Selected controller disconnection cancels run")
+	check(app.phase == app.Phase.IDLE and not app.refresh_devices_on_return, "Selected controller disconnection cancels the run and refreshes devices")
+	var device: Dictionary = app._controller_metadata("Controller model", {"serial_number": "fixture-serial", "raw_name": "fixture-name", "vendor_id": 1, "product_id": 2}, true)
+	check(device.vendor_id == 1 and device.product_id == 2 and not device.has("serial_number") and not device.has("raw_name"), "Controller metadata retains model IDs only")
 	app.device_picker.select(0)
 	app.samples = [210.0, 230.0]
 	app.run_name = "Completed benchmark"
@@ -216,9 +223,23 @@ func run() -> void:
 	app.results_folder = edited_folder
 	app._refresh_board()
 	check(app.detail.text.contains("Undated"), "Edited metadata renders safely in the details panel")
+	app.results_folder = folder.path_join("last-trial")
+	app.name_edit.text = "Finished before Escape"
+	app.count_edit.get_line_edit().text = "1"
+	app._start_run()
+	check(app.phase == app.Phase.RELEASE and app.target == 1, "Final-feedback fixture starts a one-trial run")
+	green(app)
+	app._input(key(true))
+	check(app.phase == app.Phase.FEEDBACK and app.samples.size() == 1, "Final reaction is in feedback when Escape is pressed")
+	var escape := key(true, KEY_ESCAPE)
+	escape.keycode = 0
+	app._input(escape)
+	check(app.phase == app.Phase.IDLE and app.records.size() == 1 and app.records[0].name == "Finished before Escape", "Physical Escape during final feedback saves the completed run")
 	app.results_folder = folder.path_join("malformed.json")
 	app.pending_record = record
 	app._save_pending()
 	check(not app.pending_record.is_empty() and app.retry_button.visible, "Save failure retains run for retry")
+	app._close_requested()
+	check(app.close_confirmation != null and not app.pending_record.is_empty(), "Closing with a failed save offers to keep the app open")
 	print("RESULT: %d passed; %d failures. Test files retained at %s" % [passed, failures, ProjectSettings.globalize_path(folder)])
 	quit(1 if failures else 0)

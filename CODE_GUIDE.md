@@ -10,7 +10,7 @@ Start with main.gd. The opening comments map the app. Godot opens main.tscn, whi
 4. `_input`: processes presses/releases as they arrive. This is where a reaction gets recorded.
 5. `_complete_run` and `_save_pending`: build a result and save it.
 6. `benchmark_store.gd`: calculates statistics, reads/writes JSON and handles reversible trash.
-7. `_build_ui`: read this when you want to change the layout or controls.
+7. `_build_ui` and `reaction_theme.gd` define the layout and shared visual styles.
 
 ## The state machine
 
@@ -62,7 +62,7 @@ Containers position controls. VBoxContainer stacks them; HBoxContainer places th
 
 ## Saving and preserving files
 
-`res://` is this project. `user://` is the app's writable data folder. Each completed run gets a JSON file, and duplicate names get separate files. A failed save keeps `pending_record` in memory.
+`res://` is this project. On Windows, benchmark files live under `%LOCALAPPDATA%\LatencyTester\results`. Each completed run gets a JSON file, and duplicate names get separate files. The store writes the complete record before publishing it to the leaderboard. A failed save keeps `pending_record` in memory for retry.
 
 `clear()` on an Array, Dictionary or Tree clears in-memory data or UI rows. It does not delete PC files. The trash action moves only the selected result into `results/trash`; Undo moves it back. Path checks and collision checks happen before the move. No permanent-delete operation is used.
 

@@ -14,7 +14,10 @@ static func migrate_results(base: String, legacy: String) -> String:
 	var marker := base.path_join("legacy_migration_complete")
 	if FileAccess.file_exists(marker):
 		return ""
-	if DirAccess.make_dir_recursive_absolute(base.path_join("results")) != OK:
+	var results := base.path_join("results")
+	if legacy.is_empty() or legacy.simplify_path() == results.simplify_path():
+		return ""
+	if DirAccess.make_dir_recursive_absolute(results) != OK:
 		return "Could not create the new results folder. Original results are unchanged."
 	for subfolder in ["", "trash"]:
 		var source := legacy.path_join(subfolder)
@@ -23,15 +26,19 @@ static func migrate_results(base: String, legacy: String) -> String:
 		var directory := DirAccess.open(source)
 		if directory == null:
 			return "Could not read old results. Migration will retry next launch."
-		var destination := base.path_join("results").path_join(subfolder)
+		var destination := results.path_join(subfolder)
+		var other_subfolder := "trash" if subfolder.is_empty() else ""
+		var other_source := legacy.path_join(other_subfolder)
+		var other_destination := results.path_join(other_subfolder)
 		if DirAccess.make_dir_recursive_absolute(destination) != OK:
 			return "Could not copy old results. Migration will retry next launch."
 		for filename in directory.get_files():
-			if filename.get_extension().to_lower() != "json":
+			if not _valid_filename(filename):
 				continue
 			var target := destination.path_join(filename)
-			# Never replace a result already present at the destination.
-			if FileAccess.file_exists(target):
+			# A previous attempt may have copied a result that was since trashed or restored.
+			var already_moved := FileAccess.file_exists(other_destination.path_join(filename)) and not FileAccess.file_exists(other_source.path_join(filename))
+			if FileAccess.file_exists(target) or already_moved:
 				continue
 			if DirAccess.copy_absolute(source.path_join(filename), target) != OK:
 				return "Could not copy old results. Originals are safe; migration will retry next launch."
@@ -39,6 +46,9 @@ static func migrate_results(base: String, legacy: String) -> String:
 	if completed == null:
 		return "Results copied, but migration could not be marked complete."
 	completed.store_string("Legacy results copied; original files retained.\n")
+	completed.flush()
+	if completed.get_error() != OK:
+		return "Results copied, but migration could not be marked complete."
 	return ""
 ## STORAGE AND MATH — independent of the user interface.
 ## RefCounted objects are freed automatically when no references remain.
@@ -46,11 +56,11 @@ static func migrate_results(base: String, legacy: String) -> String:
 ## a Store object. res:// means project files; user:// means writable app data.
 ## One JSON file per completed run; existing files are never overwritten.
 
-static func statistics(values: Array) -> Dictionary:
+static func statistics(values: Variant) -> Dictionary:
 	# Sorting a copy preserves the original trial order for the details view.
 	if values.is_empty():
 		return {}
-	var ordered := values.duplicate()
+	var ordered := PackedFloat64Array(values)
 	ordered.sort()
 	var total := 0.0
 	for value in ordered:
@@ -60,12 +70,14 @@ static func statistics(values: Array) -> Dictionary:
 	# We use population SD (divide by n) to describe this particular run's spread.
 	var variance := 0.0
 	for value in ordered:
-		variance += pow(float(value) - mean, 2)
+		var distance := value - mean
+		variance += distance * distance
+	@warning_ignore("integer_division")
 	var middle := ordered.size() / 2
-	var median := float(ordered[int(middle)])
+	var median := ordered[middle]
 	if ordered.size() % 2 == 0:
 		# An even-sized list has two middle values, so average those for the median.
-		median = (float(ordered[int(middle) - 1]) + median) / 2.0
+		median = ordered[middle - 1] * 0.5 + median * 0.5
 	return {"mean_ms": mean, "median_ms": median, "best_ms": ordered[0], "worst_ms": ordered[-1], "stddev_ms": sqrt(variance / ordered.size())}
 
 static func save_run(record: Dictionary, folder: String = "") -> String:
@@ -77,9 +89,10 @@ static func save_run(record: Dictionary, folder: String = "") -> String:
 		return "Could not create the results folder (error %s). Select Retry save." % error
 	var path := folder.path_join("run_%s_%s.json" % [str(Time.get_unix_time_from_system()).replace(".", "_"), Crypto.new().generate_random_bytes(8).hex_encode()])
 	# A time plus random suffix allows identical test names without overwriting runs.
-	if FileAccess.file_exists(path):
-		return "Result filename already exists; nothing was overwritten."
-	var file := FileAccess.open(path, FileAccess.WRITE)
+	var temporary_path := path + ".tmp"
+	if FileAccess.file_exists(path) or FileAccess.file_exists(temporary_path):
+		return "Result filename already exists. Select Retry save."
+	var file := FileAccess.open(temporary_path, FileAccess.WRITE)
 	if file == null:
 		return "Could not save this result (error %s). Select Retry save." % FileAccess.get_open_error()
 	file.store_string(JSON.stringify(record, "\t"))
@@ -89,6 +102,12 @@ static func save_run(record: Dictionary, folder: String = "") -> String:
 	file.close()
 	if write_error != OK:
 		return "Could not save this result (error %s). Keep the app open and select Retry save." % write_error
+	# Only complete JSON files enter the leaderboard, even if a write is interrupted.
+	if FileAccess.file_exists(path):
+		return "Result filename already exists. Select Retry save."
+	var commit_error := DirAccess.rename_absolute(temporary_path, path)
+	if commit_error != OK:
+		return "Could not finish saving this result (error %s). Select Retry save." % commit_error
 	return ""
 
 static func load_runs(folder: String = "") -> Dictionary:
@@ -101,7 +120,7 @@ static func load_runs(folder: String = "") -> Dictionary:
 	if not DirAccess.dir_exists_absolute(folder):
 		return {"records": records, "skipped": skipped}
 	for filename in DirAccess.get_files_at(folder):
-		if not filename.ends_with(".json"):
+		if not _valid_filename(filename):
 			continue
 		var file := FileAccess.open(folder.path_join(filename), FileAccess.READ)
 		if file == null:
@@ -123,6 +142,7 @@ static func load_runs(folder: String = "") -> Dictionary:
 		for sample in record.samples_ms:
 			if not (sample is float or sample is int) or not is_finite(float(sample)) or float(sample) < 0:
 				valid = false
+				break
 		if not valid:
 			skipped += 1
 			continue
@@ -133,6 +153,7 @@ static func load_runs(folder: String = "") -> Dictionary:
 		for value in record.stats.values():
 			if not is_finite(float(value)):
 				valid = false
+				break
 		if not valid:
 			skipped += 1
 			continue
@@ -140,7 +161,10 @@ static func load_runs(folder: String = "") -> Dictionary:
 		# Always derive the filename from directory enumeration, never from JSON data.
 		record["_filename"] = filename
 		records.append(record)
-	records.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return a.stats.mean_ms < b.stats.mean_ms)
+	records.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		if a.stats.mean_ms == b.stats.mean_ms:
+			return a._filename < b._filename
+		return a.stats.mean_ms < b.stats.mean_ms)
 	return {"records": records, "skipped": skipped}
 
 static func _normalize_metadata(record: Dictionary) -> void:
@@ -162,7 +186,7 @@ static func _normalize_metadata(record: Dictionary) -> void:
 
 static func _valid_filename(filename: String) -> bool:
 	# Accept a simple JSON basename only, never a path supplied inside saved data.
-	return not filename.is_empty() and filename == filename.get_file() and not filename.contains("\\") and not filename.contains(":") and filename.ends_with(".json")
+	return filename == filename.get_file() and not filename.contains("\\") and not filename.contains(":") and filename.get_extension().to_lower() == "json"
 
 static func trash_run(filename: String, folder: String = "") -> String:
 	if folder.is_empty():
